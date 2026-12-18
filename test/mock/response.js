@@ -13,6 +13,11 @@ class Response {
     } )
   }
 
+  /* as drachtio-srf: true once a final (2xx-6xx) response is sent */
+  get finalResponseSent() {
+    return this.messagesent.some( ( m ) => 200 <= m.code )
+  }
+
   static create() {
     return new Response()
   }

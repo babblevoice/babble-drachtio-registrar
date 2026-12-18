@@ -356,6 +356,123 @@ describe( "interface", function() {
     expect( store.get( req ) ).to.be.false
   } )
 
+  describe( "a REGISTER with no realm (SIP-305)", function() {
+
+    /*
+      A registered phone whose next REGISTER (same call-id) has a From with no
+      realm: it gets 403 and is unregistered now, not after authtimeout. Each
+      test leaves nothing in the store, even if it fails.
+    */
+    afterEach( function() {
+      store.clear()
+    } )
+
+    /**
+     * Register and auth bob@dummy.com.
+     |---------reg (expires 3600)------>|
+     |<--------407 proxy auth-----------|
+     |-----reg ( expires 3600 w-auth)-->|
+     |<--------200 ok-------------------|
+     */
+    async function registerbob() {
+      const ourevents = []
+      let cb
+      const options = {
+        srf: {
+          use: ( method, fn ) => {
+            expect( method ).to.equal( "register" )
+            cb = fn
+          }
+        },
+        userlookup: ( username, realm ) => {
+          expect( username ).to.equal( "bob" )
+          expect( realm ).to.equal( "dummy.com" )
+          return {
+            "secret": "biloxi",
+            "display": "Kermit Frog"
+          }
+        },
+        authtimeout: 60000,
+        em: new events.EventEmitter()
+      }
+      const registrar = new Registrar( options )
+
+      const regevent = new Promise( ( resolve ) => options.em.on( "register", resolve ) )
+      const unregevent = new Promise( ( resolve ) => options.em.on( "unregister", resolve ) )
+
+      /* one per request, like drachtio-srf */
+      const newres = () => {
+        const res = {
+          finalResponseSent: false,
+          send: ( code, body ) => {
+            ourevents.push( { code, body } )
+            if( 200 <= code ) res.finalResponseSent = true
+          }
+        }
+        return res
+      }
+
+      cb( Request.create(), newres() )
+
+      const pa = ourevents[ 0 ].body.headers[ "Proxy-Authenticate" ]
+      const req = Request.create()
+      calculateauth( req, pa )
+      req.set( "Expires", "3600" )
+      cb( req, newres() )
+
+      await regevent
+      expect( await registrar.users( "dummy.com" ) ).to.have.lengthOf( 1 )
+
+      return { registrar, ourevents, newres, pa, unregevent, reg: store.get( req ), send: ( req ) => cb( req, newres() ) }
+    }
+
+    /**
+     * @param { object } req
+     * @returns { object } - req with its From changed to one with no realm
+     */
+    function dotless( req ) {
+      req.set( "From", "<sip:bob@dummycom>;tag=12345" )
+      req._setparsedheader( "from", { "name": undefined, "uri": "sip:bob@dummycom", "params": { "tag": "12345" } } )
+      return req
+    }
+
+    it( "a re-REGISTER with no credentials", async function() {
+      const { registrar, ourevents, unregevent, send } = await registerbob()
+
+      const req = dotless( Request.create() )
+      req.set( "Expires", "3600" )
+      send( req )
+
+      const reginfo = await unregevent
+
+      expect( ourevents.map( ( e ) => e.code ) ).to.deep.equal( [ 407, 200, 403 ] )
+      expect( ourevents[ 2 ].body ).to.equal( "Unknown domain" )
+      expect( reginfo.auth.realm ).to.equal( "dummy.com" )
+      expect( store.get( req ) ).to.be.false
+      expect( await registrar.users( "dummy.com" ) ).to.have.lengthOf( 0 )
+    } )
+
+    it( "a re-REGISTER whose nonce has gone stale", async function() {
+      const { registrar, ourevents, pa, unregevent, reg, send } = await registerbob()
+
+      /* the nonce has been used too often: auth would challenge again, with
+        stale=true, but cannot without a realm */
+      reg._auth._maxcnonces = 0
+      const req = Request.create()
+      calculateauth( req, pa, 2 )
+      req.set( "Expires", "3600" )
+      await send( dotless( req ) )
+
+      const reginfo = await unregevent
+
+      expect( ourevents.map( ( e ) => e.code ) ).to.deep.equal( [ 407, 200, 403 ] )
+      expect( ourevents[ 2 ].body ).to.equal( "Unknown domain" )
+      expect( reginfo.auth.realm ).to.equal( "dummy.com" )
+      expect( reg._timers.regauth ).to.be.undefined
+      expect( store.get( req ) ).to.be.false
+      expect( await registrar.users( "dummy.com" ) ).to.have.lengthOf( 0 )
+    } )
+  } )
   it( "register with minexpires", async function() {
     /*
     |---------reg (expires 60)-------->|
