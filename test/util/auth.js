@@ -2,7 +2,7 @@
 const crypto = require( "crypto" )
 const sipauth = require( "@babblevoice/babble-drachtio-auth" )
 
-module.exports.calculateauth = ( req, proxyauth, nc = 1, password = "biloxi" ) => {
+module.exports.calculateauth = ( req, proxyauth, nc = 1, password = "biloxi", username = "bob" ) => {
 
   /* add a comma to simplify the regex */
   proxyauth += ","
@@ -24,9 +24,9 @@ module.exports.calculateauth = ( req, proxyauth, nc = 1, password = "biloxi" ) =
   const ncstr = ( "" + nc ).padStart( 8, "0" )
 
   const cnonce = crypto.randomBytes( 8 ).toString( "hex" )
-  const hash = ourauth.calcauthhash( "bob", password, "dummy.com", "sip:dummy.com;transport=UDP", "REGISTER", cnonce, ncstr )
+  const hash = ourauth.calcauthhash( username, password, "dummy.com", "sip:dummy.com;transport=UDP", "REGISTER", cnonce, ncstr )
 
-  const authstr = `Digest username="bob",
+  const authstr = `Digest username="${username}",
 realm="${auth.realm}",
 nonce="${auth.nonce}",
 uri="${auth.uri}",

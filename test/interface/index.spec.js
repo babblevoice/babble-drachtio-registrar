@@ -1124,4 +1124,137 @@ describe( "interface", function() {
       expect( emitted ).to.deep.equal( [ "register", "register.auth.failed", "unregister" ] )
     } )
   } )
+
+  describe( "a REGISTER naming another user on the same registration (SIP-342)", function() {
+
+    /* Username and realm cannot change in the same registration: a REGISTER
+      on its Call-ID and source that names another user gets 403 Inconsistent
+      and ends it. It leaves the store from under its own user, and its
+      unregister names that user. */
+
+    let cb, ourevents, unregisters, options, registrar
+
+    beforeEach( function() {
+      ourevents = []
+      unregisters = []
+      options = {
+        srf: {
+          use: ( method, fn ) => { cb = fn }
+        },
+        userlookup: () => ( { "secret": "biloxi", "display": "Kermit Frog" } ),
+        em: new events.EventEmitter()
+      }
+      options.em.on( "unregister", ( info ) => unregisters.push( info ) )
+      registrar = new Registrar( options )
+    } )
+
+    afterEach( function() {
+      store.clear()
+    } )
+
+    const res = { send: ( code, body ) => ourevents.push( { code, body } ) }
+
+    it( "is refused, and the registration leaves the store under its own user", async function() {
+      let req = Request.create()
+      req.set( "Expires", "3600" )
+      await cb( req, res )
+      expect( ourevents[ 0 ].code ).to.equal( 407 )
+      const challenge = ourevents[ 0 ].body.headers[ "Proxy-Authenticate" ]
+
+      req = Request.create()
+      calculateauth( req, challenge, 1 )
+      req.set( "Expires", "3600" )
+      await cb( req, res )
+      expect( ourevents[ 1 ].code ).to.equal( 200 )
+      expect( await registrar.user( "dummy.com", "bob" ) ).to.have.lengthOf( 1 )
+
+      /* the same Call-ID and source, answering the nonce the registration has, as alice */
+      const other = Request.create()
+      calculateauth( other, challenge, 2, "biloxi", "alice" )
+      other.set( "Expires", "3600" )
+      await cb( other, res )
+
+      expect( ourevents[ 2 ] ).to.deep.equal( { code: 403, body: "Inconsistent" } )
+      expect( store.get( req ) ).to.be.false
+      expect( await registrar.user( "dummy.com", "bob" ) ).to.have.lengthOf( 0 )
+      expect( await registrar.user( "dummy.com", "alice" ) ).to.have.lengthOf( 0 )
+      expect( registrar.getauth( req ) ).to.be.undefined
+      expect( store.stats() ).to.deep.equal( { bycallid: 0, bydomain: 0 } )
+
+      expect( unregisters ).to.have.lengthOf( 1 )
+      expect( unregisters[ 0 ].auth.username ).to.equal( "bob" )
+    } )
+  } )
+
+  describe( "a REGISTER refused for its credentials (SIP-343)", function() {
+
+    /* A user we cannot find and a wrong password get the same 403, so a
+      phone cannot learn from it which users exist. The log says which. */
+
+    let cb, ourevents
+
+    beforeEach( function() {
+      ourevents = []
+      const options = {
+        srf: {
+          use: ( method, fn ) => { cb = fn }
+        },
+        /* bob, and nobody else */
+        userlookup: ( username ) => "bob" === username ? { "secret": "biloxi", "display": "Kermit Frog" } : undefined,
+        em: new events.EventEmitter()
+      }
+      new Registrar( options )
+    } )
+
+    afterEach( function() {
+      store.clear()
+    } )
+
+    const res = { send: ( code, body ) => ourevents.push( { code, body } ) }
+
+    /**
+     * A REGISTER, challenged, then answered.
+     * @param { string } password
+     * @param { string } username
+     * @returns { Promise< object > } - the response to the answer, and what was logged
+     */
+    async function refused( password, username ) {
+      ourevents = []
+      let req = Request.create()
+      req.set( "Expires", "3600" )
+      await cb( req, res )
+      expect( ourevents[ 0 ].code ).to.equal( 407 )
+
+      req = Request.create()
+      calculateauth( req, ourevents[ 0 ].body.headers[ "Proxy-Authenticate" ], 1, password, username )
+      req.set( "Expires", "3600" )
+
+      const logged = []
+      const consoleerror = console.error
+      console.error = ( ...args ) => logged.push( args )
+      try {
+        await cb( req, res )
+      } finally {
+        console.error = consoleerror
+      }
+
+      expect( ourevents ).to.have.lengthOf( 2 )
+      expect( store.get( req ) ).to.be.false
+      return { response: ourevents[ 1 ], logged }
+    }
+
+    it( "a user we cannot find and a wrong password get the same 403, and the log tells them apart", async function() {
+      const nouser = await refused( "biloxi", "alice" )
+      const wrongpassword = await refused( "wrongpassword", "bob" )
+
+      expect( nouser.response ).to.deep.equal( { code: 403, body: "Forbidden" } )
+      expect( wrongpassword.response ).to.deep.equal( nouser.response )
+      expect( nouser.logged ).to.deep.equal( [
+        [ "REGISTER from some_source_address:5060 refused: no user alice@dummy.com" ]
+      ] )
+      expect( wrongpassword.logged ).to.deep.equal( [
+        [ "REGISTER from some_source_address:5060 refused: wrong credentials for bob@dummy.com" ]
+      ] )
+    } )
+  } )
 } )
