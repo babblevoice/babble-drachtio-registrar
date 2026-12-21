@@ -817,22 +817,11 @@ describe( "interface", function() {
     let req = Request.create()
     cb( req, res )
 
-    /* Step 3. now auth against auth request */
+    /* Step 3. answer our challenge, with the wrong password: credentials for
+       a nonce we didn't give are challenged again, not refused (SIP-329) */
+    const pa = ourevents[ 0 ].body.headers[ "Proxy-Authenticate" ]
     req = Request.create()
-
-    /* auth - but break */
-    const authstr = `Digest username="bob",
-realm="dummy.com",
-nonce="wrong",
-uri="someuri",
-qop=auth,
-algorithm=MD5,
-nc=00000001,
-cnonce="wrongcnonce",
-response="123",
-opaque="456"`
-
-    req.set( "Proxy-Authorization", authstr )
+    calculateauth( req, pa, 1, "wrongpassword" )
     req.set( "Expires", "3600" )
     cb( req, res )
 
@@ -960,5 +949,128 @@ opaque="456"`
 
     r.destroy()
 
+  } )
+
+  describe( "credentials for a nonce the registration didn't give (SIP-329)", function() {
+
+    /* a challenge nobody here made: the phone's last call's, say */
+    const elsewhere = "Digest realm=\"dummy.com\", algorithm=MD5, qop=\"auth\", " +
+      "nonce=\"0123456789abcdef0123456789abcdef\", opaque=\"fedcba9876543210fedcba9876543210\", stale=false"
+
+    let cb, ourevents, emitted, options, registrar
+
+    beforeEach( function() {
+      ourevents = []
+      emitted = []
+      options = {
+        srf: {
+          use: ( method, fn ) => { cb = fn }
+        },
+        userlookup: () => ( { "secret": "biloxi", "display": "Kermit Frog" } ),
+        em: new events.EventEmitter()
+      }
+      for( const ev of [ "register", "unregister", "register.auth.failed" ] ) {
+        options.em.on( ev, () => emitted.push( ev ) )
+      }
+      registrar = new Registrar( options )
+    } )
+
+    afterEach( function() {
+      store.clear()
+    } )
+
+    const res = { send: ( code, body ) => ourevents.push( { code, body } ) }
+
+    /**
+     * Send a REGISTER, signed for challenge if given
+     * @param { string } [ challenge ] - the Proxy-Authenticate to answer
+     * @param { number } [ nc ]
+     */
+    async function register( challenge, nc = 1 ) {
+      const req = Request.create()
+      if( challenge ) calculateauth( req, challenge, nc )
+      req.set( "Expires", "3600" )
+      await cb( req, res )
+      return req
+    }
+
+    /** @param { number } i */
+    function challengeof( i ) {
+      return ourevents[ i ].body.headers[ "Proxy-Authenticate" ]
+    }
+
+    /** @param { string } challenge */
+    function nonceof( challenge ) {
+      return /nonce="(.+?)"/.exec( challenge )[ 1 ]
+    }
+
+    it( "a refresh signed for another nonce is challenged with a new one, and the registration is kept", async function() {
+      /*
+      |---------reg------------------------>|
+      |<--------407 (nonce A)---------------|
+      |---------reg (A, nc 1)-------------->|
+      |<--------200-------------------------|
+      |---------reg (elsewhere's nonce)---->|
+      |<--------407 (nonce B, stale=false)--|
+      |---------reg (B, nc 1)-------------->|
+      |<--------200-------------------------|
+      */
+      await register()
+      const a = challengeof( 0 )
+      const req = await register( a )
+      expect( ourevents[ 1 ].code ).to.equal( 200 )
+      const reg = store.get( req )
+
+      await register( elsewhere )
+      expect( ourevents[ 2 ].code ).to.equal( 407 )
+      const b = challengeof( 2 )
+      expect( nonceof( b ) ).to.not.equal( nonceof( a ) )
+      expect( nonceof( b ) ).to.not.equal( nonceof( elsewhere ) )
+      expect( b ).to.include( "stale=false" )
+
+      expect( store.get( req ), "still registered while challenged" ).to.equal( reg )
+      expect( await registrar.user( "dummy.com", "bob" ) ).to.have.lengthOf( 1 )
+
+      await register( b )
+      expect( ourevents[ 3 ].code ).to.equal( 200 )
+      expect( store.get( req ) ).to.equal( reg )
+      expect( await registrar.user( "dummy.com", "bob" ) ).to.have.lengthOf( 1 )
+      /* a refresh emits nothing: no unregister, no auth failure */
+      expect( emitted ).to.deep.equal( [ "register" ] )
+      expect( ourevents ).to.have.lengthOf( 4 )
+    } )
+
+    it( "an answer to the first challenge signed for another nonce is challenged again, not refused", async function() {
+      await register()
+      expect( ourevents[ 0 ].code ).to.equal( 407 )
+
+      const req = await register( elsewhere )
+      expect( ourevents[ 1 ].code ).to.equal( 407 )
+      const b = challengeof( 1 )
+      expect( nonceof( b ) ).to.not.equal( nonceof( challengeof( 0 ) ) )
+
+      await register( b )
+      expect( ourevents[ 2 ].code ).to.equal( 200 )
+      expect( await registrar.user( "dummy.com", "bob" ) ).to.have.lengthOf( 1 )
+      expect( store.get( req ) ).to.be.an( "object" )
+      expect( emitted ).to.deep.equal( [ "register" ] )
+    } )
+
+    it( "a refresh with the wrong password for our own nonce is still refused, and ends the registration", async function() {
+      await register()
+      const a = challengeof( 0 )
+      const req = await register( a )
+      expect( ourevents[ 1 ].code ).to.equal( 200 )
+
+      const bad = Request.create()
+      calculateauth( bad, a, 2, "wrongpassword" )
+      bad.set( "Expires", "3600" )
+      await cb( bad, res )
+
+      expect( ourevents[ 2 ].code ).to.equal( 403 )
+      expect( store.get( req ) ).to.be.false
+      expect( await registrar.user( "dummy.com", "bob" ) ).to.have.lengthOf( 0 )
+      expect( emitted ).to.deep.equal( [ "register", "register.auth.failed", "unregister" ] )
+    } )
   } )
 } )
