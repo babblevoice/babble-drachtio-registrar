@@ -55,6 +55,7 @@ regexes = [
     '''^(?:QWxhZGRpbjpvcGVuIHNlc2FtZQ==|dXNlcm5hbWU6cGFzc3dvcmQ=|dXNlcjpwYXNzd29yZA==)$''',
 ]
 
+# This repository's own.
 # babble-drachtio-registrar only.
 [[allowlists]]
 description = "SIP digest-auth nonce and opaque test values in the interface tests: fixtures, not secrets"
