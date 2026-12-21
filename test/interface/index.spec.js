@@ -1072,5 +1072,56 @@ describe( "interface", function() {
       expect( await registrar.user( "dummy.com", "bob" ) ).to.have.lengthOf( 0 )
       expect( emitted ).to.deep.equal( [ "register", "register.auth.failed", "unregister" ] )
     } )
+
+    it( "a refresh that repeats nc with the right password is challenged with stale=true, and the registration is kept", async function() {
+      /* a Grandstream HT801 sends nc 1 on every refresh of our nonce
+      |---------reg------------------------>|
+      |<--------407 (nonce A)---------------|
+      |---------reg (A, nc 1)-------------->|
+      |<--------200-------------------------|
+      |---------reg (A, nc 1 again)-------->|
+      |<--------407 (nonce B, stale=true)---|
+      |---------reg (B, nc 1)-------------->|
+      |<--------200-------------------------|
+      */
+      await register()
+      const a = challengeof( 0 )
+      const req = await register( a )
+      expect( ourevents[ 1 ].code ).to.equal( 200 )
+      const reg = store.get( req )
+
+      await register( a, 1 )
+      expect( ourevents[ 2 ].code ).to.equal( 407 )
+      const b = challengeof( 2 )
+      expect( nonceof( b ) ).to.not.equal( nonceof( a ) )
+      expect( b ).to.include( "stale=true" )
+
+      expect( store.get( req ), "still registered while challenged" ).to.equal( reg )
+      expect( await registrar.user( "dummy.com", "bob" ) ).to.have.lengthOf( 1 )
+
+      await register( b, 1 )
+      expect( ourevents[ 3 ].code ).to.equal( 200 )
+      expect( store.get( req ) ).to.equal( reg )
+      expect( await registrar.user( "dummy.com", "bob" ) ).to.have.lengthOf( 1 )
+      expect( emitted ).to.deep.equal( [ "register" ] )
+      expect( ourevents ).to.have.lengthOf( 4 )
+    } )
+
+    it( "a refresh that repeats nc with the wrong password is still refused, and ends the registration", async function() {
+      await register()
+      const a = challengeof( 0 )
+      const req = await register( a )
+      expect( ourevents[ 1 ].code ).to.equal( 200 )
+
+      const bad = Request.create()
+      calculateauth( bad, a, 1, "wrongpassword" )
+      bad.set( "Expires", "3600" )
+      await cb( bad, res )
+
+      expect( ourevents[ 2 ].code ).to.equal( 403 )
+      expect( store.get( req ) ).to.be.false
+      expect( await registrar.user( "dummy.com", "bob" ) ).to.have.lengthOf( 0 )
+      expect( emitted ).to.deep.equal( [ "register", "register.auth.failed", "unregister" ] )
+    } )
   } )
 } )
