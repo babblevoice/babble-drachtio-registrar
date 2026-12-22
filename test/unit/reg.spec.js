@@ -1,6 +1,8 @@
 const expect = require( "chai" ).expect
 
+const sipauth = require( "@babblevoice/babble-drachtio-auth" )
 const Request = require( "../mock/request.js" )
+const Response = require( "../mock/response.js" )
 const reg = require( "../../lib/reg.js" )
 const store = require( "../../lib/store.js" )
 
@@ -185,5 +187,83 @@ describe( "reg.js", function() {
 
     r.destroy()
 
+  } )
+
+  describe( "a REGISTER whose From has no realm (SIP-305)", function() {
+
+    /*
+      A phone set up with SIP domain "albanyhousemedical" rather than
+      "albanyhousemedical.babblevoice.com". Auth cannot challenge it, so
+      the phone gets 403 (from auth 1.3.2, or from reg with an older auth)
+      and the registration does not wait for an answer that won't come.
+    */
+    function dotlessrequest() {
+      const req = Request.create()
+      req.set( "from", "<sip:1014@albanyhousemedical>;tag=d9e2de25" )
+      req.set( "expires", "3600" )
+      req._setparsedheader( "from", { "name": undefined, "uri": "sip:1014@albanyhousemedical", "params": { "tag": "6354b92a" } } )
+      return req
+    }
+
+    it( "is not kept: no challenge, nothing in the store and no auth timer", function() {
+      const req = dotlessrequest()
+      const res = Response.create()
+      const r = reg.create( req, res, { "authtimeout": 60000, "proxy": false } )
+
+      expect( store.get( req ) ).to.be.false
+      expect( r._timers.regauth ).to.be.undefined
+      expect( res.messagesent ).to.deep.equal( [ { code: 403, options: "Unknown domain" } ] )
+    } )
+
+    describe( "the phone gets exactly one final response, whichever auth is installed", function() {
+
+      /* auth before 1.3.2 sends nothing when it cannot challenge; 1.3.2 sends
+        its own 403 (or 400 with no From) */
+      const requestauth = sipauth.prototype.requestauth
+      afterEach( function() {
+        sipauth.prototype.requestauth = requestauth
+      } )
+
+      it( "403 from reg when auth sent nothing", function() {
+        sipauth.prototype.requestauth = () => false
+        const req = dotlessrequest()
+        const res = Response.create()
+        reg.create( req, res, { "authtimeout": 60000, "proxy": false } )
+
+        expect( res.messagesent ).to.deep.equal( [ { code: 403, options: "Unknown domain" } ] )
+        expect( store.get( req ) ).to.be.false
+      } )
+
+      it( "nothing more from reg when auth sent its own", function() {
+        sipauth.prototype.requestauth = ( req, res ) => {
+          res.send( 400 )
+          return false
+        }
+        const req = dotlessrequest()
+        const res = Response.create()
+        reg.create( req, res, { "authtimeout": 60000, "proxy": false } )
+
+        expect( res.messagesent ).to.deep.equal( [ { code: 400, options: undefined } ] )
+        expect( store.get( req ) ).to.be.false
+      } )
+    } )
+
+    it( "ends a registration whose next REGISTER has no realm", async function() {
+      const res = Response.create()
+      const r = reg.create( Request.create(), res, { "authtimeout": 60000, "proxy": false } )
+      expect( res.messagesent[ 0 ].code ).to.equal( 401 )
+      expect( r._timers.regauth ).to.not.be.undefined
+
+      /* same call-id and source, so the same registration */
+      const req = dotlessrequest()
+      expect( store.get( req ) ).to.equal( r )
+
+      const res2 = Response.create()
+      await r._update( req, res2 )
+
+      expect( store.get( req ) ).to.be.false
+      expect( r._timers.regauth ).to.be.undefined
+      expect( res2.messagesent ).to.deep.equal( [ { code: 403, options: "Unknown domain" } ] )
+    } )
   } )
 } )
